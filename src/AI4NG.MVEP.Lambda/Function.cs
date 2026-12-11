@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
+using Amazon.DynamoDBv2;
 using Amazon.Lambda.Core;
 using Amazon.S3;
 using AI4NG.MVEP.Core;
@@ -27,6 +29,18 @@ public class Function
         {
             throw new ArgumentException(
                 "S3 bucket and key are required.");
+        }
+
+        string? tableName = null;
+        if (request.PersistClassifier)
+        {
+            ClassifierRepository.ValidateRequest(request);
+            tableName = Environment.GetEnvironmentVariable("MVEP_CLASSIFIER_TABLE");
+            if (string.IsNullOrWhiteSpace(tableName))
+            {
+                throw new InvalidOperationException(
+                    "MVEP_CLASSIFIER_TABLE is not configured.");
+            }
         }
 
         var extension = Path.GetExtension(request.S3Key)
@@ -80,6 +94,14 @@ public class Function
                     inputPath,
                     csvPath);
 
+                if (request.PersistClassifier &&
+                    !string.Equals(metadata.SessionName, request.SessionName,
+                        StringComparison.Ordinal))
+                {
+                    throw new InvalidDataException(
+                        "Session name does not match recording metadata.");
+                }
+
                 fs = metadata.Frequency;
 
                 context.Logger.LogLine(
@@ -117,6 +139,23 @@ public class Function
             context.Logger.LogLine(
                 $"Channels: " +
                 $"{string.Join(",", result.Parameters.Channels)}");
+
+            if (request.PersistClassifier)
+            {
+                using var inputStream = File.OpenRead(inputPath);
+                var inputSha256 = Convert.ToHexString(
+                    await SHA256.HashDataAsync(inputStream));
+
+                using var dynamoClient = new AmazonDynamoDBClient();
+                var repository = new ClassifierRepository(
+                    dynamoClient, tableName!);
+
+                await repository.SaveAsync(
+                    request, result, inputSha256);
+
+                context.Logger.LogLine(
+                    $"Classifier {request.ClassifierId} persisted or already present.");
+            }
 
             return result;
         }

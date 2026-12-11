@@ -3,7 +3,7 @@ Description: Proposed mVEP classifier table, matching T1 lookup keys. Review bef
 Parameters:
   ClassifierTableName:
     Type: String
-    Default: MVEPClassifierParameters
+    Default: ai4ng-dev-mvep-classifier-parameters
 Resources:
   MvepClassifierTable:
     Type: AWS::DynamoDB::Table
