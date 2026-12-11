@@ -1,0 +1,51 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Dedicated execution role for AI4NG mVEP classifier training.
+Parameters:
+  TrainingRoleName:
+    Type: String
+    Default: ai4ng-dev-mvep-training-role
+  UploadBucketName:
+    Type: String
+    Default: ai4ng-dev-eeg-upload-047719656259
+  ResultsBucketName:
+    Type: String
+    Default: ai4ng-dev-eeg-results-047719656259
+  ClassifierTableName:
+    Type: String
+    Default: ai4ng-dev-mvep-classifier-parameters
+Resources:
+  MvepTrainingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref TrainingRoleName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: mvep-training-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadTrainingInputs
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::${UploadBucketName}/*
+                  - !Sub arn:${AWS::Partition}:s3:::${ResultsBucketName}/mvep-test/*
+              - Sid: PersistMvepClassifiers
+                Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ClassifierTableName}
+Outputs:
+  TrainingRoleName:
+    Value: !Ref MvepTrainingRole
+  TrainingRoleArn:
+    Value: !GetAtt MvepTrainingRole.Arn
