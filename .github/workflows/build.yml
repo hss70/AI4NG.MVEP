@@ -1,0 +1,17 @@
+name: Build
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: dotnet build AI4NG.MVEP.sln -c Release
+      - run: dotnet run --project src/AI4NG.MVEP.Console -c Release --no-build -- --help
+      - run: cd src/AI4NG.MVEP.Core/Legacy && sha256sum -c ../../../docs/legacy-sha256.txt

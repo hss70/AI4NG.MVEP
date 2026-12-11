@@ -1,0 +1,39 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Proposed mVEP classifier table, matching T1 lookup keys. Review before deployment.
+Parameters:
+  ClassifierTableName:
+    Type: String
+    Default: MVEPClassifierParameters
+Resources:
+  MvepClassifierTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Ref ClassifierTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: classifierId, AttributeType: N }
+        - { AttributeName: sessionId, AttributeType: N }
+        - { AttributeName: userId, AttributeType: S }
+        - { AttributeName: timestamp, AttributeType: N }
+      KeySchema:
+        - { AttributeName: classifierId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: UserIdTimestampIndex
+          KeySchema:
+            - { AttributeName: userId, KeyType: HASH }
+            - { AttributeName: timestamp, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: SessionIdTimestampIndex
+          KeySchema:
+            - { AttributeName: sessionId, KeyType: HASH }
+            - { AttributeName: timestamp, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+Outputs:
+  ClassifierTableName:
+    Value: !Ref MvepClassifierTable
+  ClassifierTableArn:
+    Value: !GetAtt MvepClassifierTable.Arn

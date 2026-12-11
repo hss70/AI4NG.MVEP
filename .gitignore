@@ -1,0 +1,17 @@
+**/bin/
+**/obj/
+.vs/
+.idea/
+*.user
+*.suo
+TestData/
+local-data/
+artifacts/
+*.csv
+*.zip
+*.mat
+*.edf
+*.bdf
+classifier.json
+.env
+appsettings.Local.json
