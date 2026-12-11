@@ -38,11 +38,23 @@ Resources:
                 Resource:
                   - !Sub arn:${AWS::Partition}:s3:::${UploadBucketName}/*
                   - !Sub arn:${AWS::Partition}:s3:::${ResultsBucketName}/mvep-test/*
+              - Sid: ReadMvepArtifacts
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ResultsBucketName}/results/mvep/*
+              - Sid: CreateMvepArtifacts
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ResultsBucketName}/results/mvep/*
+                Condition:
+                  StringEquals:
+                    s3:if-none-match: '*'
               - Sid: PersistMvepClassifiers
                 Effect: Allow
                 Action:
                   - dynamodb:PutItem
                   - dynamodb:GetItem
+                  - dynamodb:UpdateItem
                 Resource: !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ClassifierTableName}
 Outputs:
   TrainingRoleName:

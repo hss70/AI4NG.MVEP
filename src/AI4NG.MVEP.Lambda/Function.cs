@@ -32,6 +32,7 @@ public class Function
         }
 
         string? tableName = null;
+        ClassifierArtifactKeys? artifactKeys = null;
         if (request.PersistClassifier)
         {
             ClassifierRepository.ValidateRequest(request);
@@ -41,6 +42,16 @@ public class Function
                 throw new InvalidOperationException(
                     "MVEP_CLASSIFIER_TABLE is not configured.");
             }
+
+            var resultsBucket = Environment.GetEnvironmentVariable("MVEP_RESULTS_BUCKET");
+            if (string.IsNullOrWhiteSpace(resultsBucket))
+            {
+                throw new InvalidOperationException(
+                    "MVEP_RESULTS_BUCKET is not configured.");
+            }
+
+            artifactKeys = ClassifierArtifactRepository.GetKeys(
+                resultsBucket, request);
         }
 
         var extension = Path.GetExtension(request.S3Key)
@@ -150,11 +161,18 @@ public class Function
                 var repository = new ClassifierRepository(
                     dynamoClient, tableName!);
 
-                await repository.SaveAsync(
-                    request, result, inputSha256);
+                await repository.ReserveAsync(
+                    request, result, inputSha256, artifactKeys!);
+
+                var artifactRepository = new ClassifierArtifactRepository(_s3Client);
+                await artifactRepository.SaveAsync(
+                    result, artifactKeys!, workingDirectory);
+
+                await repository.CompleteAsync(
+                    request, inputSha256, artifactKeys!);
 
                 context.Logger.LogLine(
-                    $"Classifier {request.ClassifierId} persisted or already present.");
+                    $"Classifier {request.ClassifierId} and artifacts persisted.");
             }
 
             return result;

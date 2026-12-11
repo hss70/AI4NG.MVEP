@@ -43,10 +43,11 @@ public sealed class ClassifierRepository
         }
     }
 
-    public async Task SaveAsync(
+    public async Task ReserveAsync(
         TrainingRequest request,
         TrainingOutput output,
-        string inputSha256)
+        string inputSha256,
+        ClassifierArtifactKeys keys)
     {
         ValidateRequest(request);
 
@@ -67,7 +68,12 @@ public sealed class ClassifierRepository
             ["inputS3Bucket"] = new() { S = request.S3Bucket },
             ["inputS3Key"] = new() { S = request.S3Key },
             ["inputSha256"] = new() { S = inputSha256 },
-            ["trainingJobId"] = new() { S = request.TrainingJobId! }
+            ["trainingJobId"] = new() { S = request.TrainingJobId! },
+            ["artifactStatus"] = new() { S = "PENDING" },
+            ["artifactBucket"] = new() { S = keys.Bucket },
+            ["s3Key"] = new() { S = keys.JsonKey },
+            ["pmS3Key"] = new() { S = keys.PmKey },
+            ["fileName"] = new() { S = "classifier.json" }
         };
 
         try
@@ -106,16 +112,101 @@ public sealed class ClassifierRepository
                     value.S != item[name].S ||
                     value.N != item[name].N) ||
                 !existing.TryGetValue("mvep", out var model) ||
-                model.M is null ||
-                !model.M.TryGetValue("fs", out var storedFs) ||
-                storedFs.N != item["mvep"].M["fs"].N)
+                !Equivalent(model, item["mvep"]) ||
+                !existing.TryGetValue("metrics", out var metrics) ||
+                !Equivalent(metrics, item["metrics"]) ||
+                new[] { "artifactBucket", "s3Key", "pmS3Key", "fileName" }
+                    .Any(name => existing.TryGetValue(name, out var stored) &&
+                        stored.S != item[name].S))
             {
                 throw new InvalidOperationException(
                     "Classifier ID is already assigned to a different training job.");
             }
 
             // Identical logical job: keep the original item and timestamp.
+            // Older records without artifact keys can be completed in place.
         }
+    }
+
+    public async Task CompleteAsync(
+        TrainingRequest request,
+        string inputSha256,
+        ClassifierArtifactKeys keys)
+    {
+        // Publish completion only after both artifacts exist. Never replace
+        // the model, metrics, or original timestamp.
+        await _client.UpdateItemAsync(new UpdateItemRequest
+        {
+            TableName = _tableName,
+            Key = new Dictionary<string, AttributeValue>
+            {
+                ["classifierId"] = Number(request.ClassifierId!.Value)
+            },
+            UpdateExpression =
+                "SET artifactStatus = :complete, artifactBucket = :bucket, " +
+                "s3Key = :json, pmS3Key = :pm, fileName = :file",
+            ConditionExpression =
+                "trainingJobId = :job AND inputSha256 = :hash AND " +
+                "userId = :user AND sessionId = :session AND sessionName = :name AND " +
+                "(attribute_not_exists(artifactBucket) OR artifactBucket = :bucket) AND " +
+                "(attribute_not_exists(s3Key) OR s3Key = :json) AND " +
+                "(attribute_not_exists(pmS3Key) OR pmS3Key = :pm) AND " +
+                "(attribute_not_exists(fileName) OR fileName = :file)",
+            ExpressionAttributeValues = new Dictionary<string, AttributeValue>
+            {
+                [":complete"] = new() { S = "COMPLETE" },
+                [":bucket"] = new() { S = keys.Bucket },
+                [":json"] = new() { S = keys.JsonKey },
+                [":pm"] = new() { S = keys.PmKey },
+                [":file"] = new() { S = "classifier.json" },
+                [":job"] = new() { S = request.TrainingJobId! },
+                [":hash"] = new() { S = inputSha256 },
+                [":user"] = new() { S = request.UserId! },
+                [":session"] = Number(request.SessionId!.Value),
+                [":name"] = new() { S = request.SessionName! }
+            }
+        });
+    }
+
+    private static bool Equivalent(AttributeValue actual, AttributeValue expected)
+    {
+        // DynamoDB can normalise number strings. Compare numeric values,
+        // not their textual representation, while preserving list order.
+        if (expected.N is not null)
+        {
+            return actual.N is not null &&
+                double.TryParse(actual.N, NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out var actualNumber) &&
+                double.TryParse(expected.N, NumberStyles.Float,
+                    CultureInfo.InvariantCulture, out var expectedNumber) &&
+                actualNumber == expectedNumber;
+        }
+
+        if (expected.S is not null)
+        {
+            return actual.S == expected.S;
+        }
+
+        if (expected.M is not null)
+        {
+            return actual.M is not null &&
+                actual.M.Count == expected.M.Count &&
+                expected.M.All(pair =>
+                    actual.M.TryGetValue(pair.Key, out var value) &&
+                    Equivalent(value, pair.Value));
+        }
+
+        if (expected.L is not null)
+        {
+            return actual.L is not null &&
+                actual.L.Count == expected.L.Count &&
+                expected.L.Select((value, i) =>
+                    Equivalent(actual.L[i], value)).All(match => match);
+        }
+
+        return actual.N is null && actual.S is null &&
+            actual.M is null && actual.L is null &&
+            actual.BOOL == expected.BOOL;
     }
 
     private static AttributeValue Number(long value) =>
