@@ -29,36 +29,80 @@ public class Function
                 "S3 bucket and key are required.");
         }
 
-        if (request.Fs != 125 && request.Fs != 250)
+        var extension = Path.GetExtension(request.S3Key)
+            .ToLowerInvariant();
+
+        if (extension != ".zip" && extension != ".csv")
         {
             throw new ArgumentException(
-                "Expected sampling frequency of 125 or 250 Hz.");
+                "Expected a ZIP or CSV file.");
         }
 
-        string localPath = Path.Combine(
+        string workingDirectory = Path.Combine(
             Path.GetTempPath(),
-            $"{Guid.NewGuid()}.csv");
+            Guid.NewGuid().ToString());
+
+        Directory.CreateDirectory(workingDirectory);
 
         try
         {
-            using var response =
+            string inputPath = Path.Combine(
+                workingDirectory,
+                $"input{extension}");
+
+            using (var response =
                 await _s3Client.GetObjectAsync(
                     request.S3Bucket,
-                    request.S3Key);
-
-            using (var stream = File.Create(localPath))
+                    request.S3Key))
             {
+                if (response.ContentLength > 100L * 1024 * 1024)
+                {
+                    throw new InvalidDataException(
+                        "Input file exceeds maximum size.");
+                }
+
+                using var stream = File.Create(inputPath);
+
                 await response.ResponseStream
                     .CopyToAsync(stream);
             }
 
-            var settings =
-                TrainingService.GameSettings(request.Fs);
+            string csvPath;
+            double fs;
+
+            if (extension == ".zip")
+            {
+                csvPath = Path.Combine(
+                    workingDirectory,
+                    "data.csv");
+
+                var metadata = SessionFileReader.Extract(
+                    inputPath,
+                    csvPath);
+
+                fs = metadata.Frequency;
+
+                context.Logger.LogLine(
+                    $"Session metadata loaded. Fs: {fs}");
+            }
+            else
+            {
+                csvPath = inputPath;
+                fs = request.Fs;
+            }
+
+            if (fs != 125 && fs != 250)
+            {
+                throw new ArgumentException(
+                    "Expected sampling frequency of 125 or 250 Hz.");
+            }
+
+            var settings = TrainingService.GameSettings(fs);
 
             var stopwatch = Stopwatch.StartNew();
 
             var result = TrainingService.Train(
-                localPath,
+                csvPath,
                 settings);
 
             stopwatch.Stop();
@@ -78,9 +122,11 @@ public class Function
         }
         finally
         {
-            if (File.Exists(localPath))
+            if (Directory.Exists(workingDirectory))
             {
-                File.Delete(localPath);
+                Directory.Delete(
+                    workingDirectory,
+                    recursive: true);
             }
         }
     }
