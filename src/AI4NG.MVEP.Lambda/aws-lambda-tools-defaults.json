@@ -1,0 +1,11 @@
+{
+    "region": "eu-west-2",
+    "configuration": "Release",
+    "framework": "net10.0",
+    "function-runtime": "dotnet10",
+    "function-memory-size": 1024,
+    "function-timeout": 60,
+    "function-architecture": "x86_64",
+    "function-handler": "AI4NG.MVEP.Lambda::AI4NG.MVEP.Lambda.Function::FunctionHandler",
+    "function-name": "AI4NG-MVEP-Training-Test"
+}
