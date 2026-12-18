@@ -1,0 +1,319 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: AI4NG mVEP CI/CD using CodeConnections, CodeBuild and CloudFormation.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedPattern: '[a-z][a-z0-9-]{0,15}'
+  ConnectionArn:
+    Type: String
+    Description: Existing AVAILABLE GitHub CodeConnections ARN with access to the repository.
+  GitHubRepository:
+    Type: String
+    Default: hss70/AI4NG.MVEP
+  GitHubBranch:
+    Type: String
+    Default: main
+  ArtifactBucketName:
+    Type: String
+    Description: Existing same-account, same-region S3 deployment artifact bucket (not the EEG upload or results bucket).
+    AllowedPattern: '[a-z0-9.-]{3,63}'
+  TrainingRoleName:
+    Type: String
+    Description: Existing mVEP Lambda execution IAM role name (without a path).
+    AllowedPattern: '[a-zA-Z0-9+=,.@_-]{1,64}'
+  ClassifierTableName:
+    Type: String
+    Description: Existing mVEP classifier parameters table.
+    AllowedPattern: '[a-zA-Z0-9_.-]{3,255}'
+  ResultsBucketName:
+    Type: String
+    Description: Existing EEG results bucket.
+    AllowedPattern: '[a-z0-9.-]{3,63}'
+
+Resources:
+  TrainingDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ai4ng-${EnvironmentName}-mvep-cfn-deploy-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: DeployMvepTrainingFunction
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ManageOnlyPermanentMvepFunction
+                Effect: Allow
+                Action:
+                  - lambda:CreateFunction
+                  - lambda:GetFunction
+                  - lambda:GetFunctionConfiguration
+                  - lambda:UpdateFunctionCode
+                  - lambda:UpdateFunctionConfiguration
+                  - lambda:DeleteFunction
+                  - lambda:ListTags
+                  - lambda:TagResource
+                  - lambda:UntagResource
+                  - lambda:GetRuntimeManagementConfig
+                  - lambda:GetFunctionCodeSigningConfig
+                  - lambda:GetFunctionConcurrency
+                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:ai4ng-${EnvironmentName}-mvep-training
+              - Sid: ReadPackagedCode
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}/AI4NG-MVEP-Training-${EnvironmentName}/packages/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: ReadExistingExecutionRole
+                Effect: Allow
+                Action: iam:GetRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${TrainingRoleName}
+              - Sid: PassExistingExecutionRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${TrainingRoleName}
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ai4ng-${EnvironmentName}-mvep-codebuild-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/AI4NG-MVEP-Training-Build-${EnvironmentName}
+      Policies:
+        - PolicyName: BuildAndPackageMvep
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteBuildLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/AI4NG-MVEP-Training-Build-${EnvironmentName}
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/AI4NG-MVEP-Training-Build-${EnvironmentName}:*
+              - Sid: ReadArtifactBucketMetadata
+                Effect: Allow
+                Action:
+                  - s3:GetBucketAcl
+                  - s3:GetBucketLocation
+                  - s3:GetBucketVersioning
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: ReadAndWriteMvepBuildArtifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}/AI4NG-MVEP-Training-${EnvironmentName}/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: ValidatePackagedTemplate
+                Effect: Allow
+                Action: cloudformation:ValidateTemplate
+                Resource: '*'
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub AI4NG-MVEP-Training-Build-${EnvironmentName}
+      Description: Build, verify legacy source checksums, and package the AI4NG mVEP trainer.
+      ServiceRole: !GetAtt BuildRole.Arn
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: buildspec.yml
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        ImagePullCredentialsType: CODEBUILD
+        PrivilegedMode: false
+        EnvironmentVariables:
+          - Name: MVEP_ARTIFACT_BUCKET
+            Value: !Ref ArtifactBucketName
+          - Name: MVEP_PACKAGE_PREFIX
+            Value: !Sub AI4NG-MVEP-Training-${EnvironmentName}/packages
+      TimeoutInMinutes: 15
+      QueuedTimeoutInMinutes: 30
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ai4ng-${EnvironmentName}-mvep-codepipeline-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RunMvepPipeline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: UseExistingGitHubConnection
+                Effect: Allow
+                Action:
+                  - codeconnections:UseConnection
+                  - codestar-connections:UseConnection
+                Resource: !Ref ConnectionArn
+              - Sid: ReadArtifactBucketMetadata
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:GetBucketVersioning
+                  - s3:GetBucketAcl
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: AccessOnlyMvepPipelineArtifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}/AI4NG-MVEP-Training-${EnvironmentName}/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: RunMvepBuild
+                Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource: !GetAtt BuildProject.Arn
+              - Sid: CreateOrUpdateOnlyMvepTrainingStack
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateStack
+                  - cloudformation:UpdateStack
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:GetTemplate
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/AI4NG-MVEP-Training-${EnvironmentName}/*
+              - Sid: ValidateTemplate
+                Effect: Allow
+                Action: cloudformation:ValidateTemplate
+                Resource: '*'
+              - Sid: PassCloudFormationDeploymentRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt TrainingDeployRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+
+  TrainingPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub AI4NG-MVEP-Training-${EnvironmentName}
+      PipelineType: V1
+      RoleArn: !GetAtt PipelineRole.Arn
+      RestartExecutionOnUpdate: true
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactBucketName
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: '1'
+              Configuration:
+                ConnectionArn: !Ref ConnectionArn
+                FullRepositoryId: !Ref GitHubRepository
+                BranchName: !Ref GitHubBranch
+                DetectChanges: 'true'
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts:
+                - Name: SourceArtifact
+              RunOrder: 1
+        - Name: Build
+          Actions:
+            - Name: BuildAndPackage
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref BuildProject
+              InputArtifacts:
+                - Name: SourceArtifact
+              OutputArtifacts:
+                - Name: BuildArtifact
+              RunOrder: 1
+        - Name: Deploy
+          Actions:
+            - Name: DeployTrainingLambda
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: '1'
+              Configuration:
+                ActionMode: CREATE_UPDATE
+                StackName: !Sub AI4NG-MVEP-Training-${EnvironmentName}
+                TemplatePath: BuildArtifact::packaged-template.yaml
+                RoleArn: !GetAtt TrainingDeployRole.Arn
+                ParameterOverrides: !Sub |
+                  {
+                    "FunctionName": "ai4ng-${EnvironmentName}-mvep-training",
+                    "TrainingRoleArn": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${TrainingRoleName}",
+                    "ClassifierTableName": "${ClassifierTableName}",
+                    "ResultsBucketName": "${ResultsBucketName}"
+                  }
+              InputArtifacts:
+                - Name: BuildArtifact
+              RunOrder: 1
+
+Outputs:
+  PipelineName:
+    Value: !Ref TrainingPipeline
+  BuildProjectName:
+    Value: !Ref BuildProject
+  TrainingStackName:
+    Value: !Sub AI4NG-MVEP-Training-${EnvironmentName}
+  TrainingFunctionName:
+    Value: !Sub ai4ng-${EnvironmentName}-mvep-training
+  TrainingFunctionArn:
+    Value: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:ai4ng-${EnvironmentName}-mvep-training

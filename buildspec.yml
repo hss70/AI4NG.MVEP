@@ -1,0 +1,44 @@
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+  install:
+    runtime-versions:
+      dotnet: '10.0'
+    commands:
+      - dotnet --info
+      - dotnet --list-runtimes
+      # The build image includes both .NET 10 and .NET 8; the console must run on .NET 8.
+      - dotnet --list-runtimes | grep -E '^Microsoft\.NETCore\.App 8\.'
+  pre_build:
+    commands:
+      - 'test -n "$MVEP_ARTIFACT_BUCKET" && test -n "$MVEP_PACKAGE_PREFIX"'
+      - (cd src/AI4NG.MVEP.Core/Legacy && sha256sum -c ../../../docs/legacy-sha256.txt)
+  build:
+    commands:
+      - dotnet build AI4NG.MVEP.sln -c Release
+      - dotnet run --project src/AI4NG.MVEP.Console -c Release --no-build -- --help
+      - mkdir -p artifacts
+      - dotnet publish src/AI4NG.MVEP.Lambda/AI4NG.MVEP.Lambda.csproj -c Release --framework net10.0 --runtime linux-x64 --self-contained false /p:GenerateRuntimeConfigurationFiles=true --output artifacts/lambda-publish
+      - test -f artifacts/lambda-publish/AI4NG.MVEP.Lambda.dll
+      - test -f artifacts/lambda-publish/AI4NG.MVEP.Lambda.runtimeconfig.json
+      - (cd artifacts/lambda-publish && zip -q -r ../mvep-lambda.zip .)
+      - unzip -tq artifacts/mvep-lambda.zip
+      # The CLI rewrites the local Code path to a content-addressed S3 object.
+      # Force upload avoids needing bucket-wide ListBucket permission for existence checks.
+      - >-
+        aws cloudformation package
+        --template-file infra/mvep-training-template.yaml
+        --s3-bucket "$MVEP_ARTIFACT_BUCKET"
+        --s3-prefix "$MVEP_PACKAGE_PREFIX"
+        --force-upload
+        --output-template-file artifacts/packaged-template.yaml
+        --region "$AWS_REGION"
+      - aws cloudformation validate-template --template-body file://artifacts/packaged-template.yaml --region "$AWS_REGION"
+
+artifacts:
+  base-directory: artifacts
+  files:
+    - packaged-template.yaml
