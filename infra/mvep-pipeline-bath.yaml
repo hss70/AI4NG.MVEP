@@ -1,0 +1,388 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Bath mVEP CI. Build and preview an in-place training code change only.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues: [prod]
+    AllowedPattern: '[a-z][a-z0-9-]{0,15}'
+  ConnectionArn:
+    Type: String
+    Default: arn:aws:codeconnections:eu-west-2:748752133403:connection/1b7b27c7-7376-4478-9f8b-10d63e2cf1a5
+    Description: Existing AVAILABLE GitHub CodeConnections ARN with access to the repository.
+  GitHubRepository:
+    Type: String
+    Default: hss70/AI4NG.MVEP
+  GitHubBranch:
+    Type: String
+    Default: main
+  ArtifactBucketName:
+    Type: String
+    Default: ai4ng-prod-sam-artifacts-748752133403
+    Description: Existing same-account, same-region S3 deployment artifact bucket (not the EEG upload or results bucket).
+    AllowedPattern: '[a-z0-9.-]{3,63}'
+  TrainingRoleName:
+    Type: String
+    Default: UOB_Service_ai4ng-prod-mvep-training-role
+    Description: Existing mVEP Lambda execution IAM role name (without a path).
+    AllowedPattern: '[a-zA-Z0-9+=,.@_-]{1,64}'
+  ClassifierTableName:
+    Type: String
+    Default: ai4ng-prod-mvep-classifier-parameters
+    Description: Existing mVEP classifier parameters table.
+    AllowedPattern: '[a-zA-Z0-9_.-]{3,255}'
+  ResultsBucketName:
+    Type: String
+    Default: ai4ng-prod-eeg-results-748752133403
+    Description: Existing EEG results bucket.
+    AllowedPattern: '[a-z0-9.-]{3,63}'
+
+Resources:
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/BathDelegatedBoundaryPolicy
+      RoleName: !Sub UOB_Service_ai4ng-${EnvironmentName}-mvep-codebuild-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/AI4NG-MVEP-Training-Build-${EnvironmentName}
+      Policies:
+        - PolicyName: PackageAndPreviewMvep
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: WriteBuildLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/AI4NG-MVEP-Training-Build-${EnvironmentName}
+                  - !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/AI4NG-MVEP-Training-Build-${EnvironmentName}:*
+              - Sid: ReadArtifactBucketMetadata
+                Effect: Allow
+                Action:
+                  - s3:GetBucketAcl
+                  - s3:GetBucketLocation
+                  - s3:GetBucketVersioning
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: ReadAndWriteMvepBuildArtifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                # CodePipeline truncates its artifact folder to the first 20 characters.
+                # Use separate artifact buckets for environments sharing this prefix.
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}/AI4NG-MVEP-Training-/*
+                  - !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}/AI4NG-MVEP-Training-${EnvironmentName}/packages/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:DescribeChangeSet]
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/AI4NG-MVEP-Training-prod/*
+              - Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/AI4NG-MVEP-Training-prod/*
+                Condition:
+                  StringLike:
+                    cloudformation:ChangeSetName: bath-mvep-*
+                  'Null':
+                    cloudformation:RoleArn: 'true'
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub AI4NG-MVEP-Training-Build-${EnvironmentName}
+      Description: Build, verify legacy source checksums, and package the AI4NG mVEP trainer.
+      ServiceRole: !GetAtt BuildRole.Arn
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          env:
+            shell: bash
+            exported-variables: [MVEP_CHANGE_SET]
+          phases:
+            install:
+              runtime-versions:
+                dotnet: '10.0'
+            build:
+              commands:
+                - |
+                  set -euo pipefail
+                  cd "$CODEBUILD_SRC_DIR"
+                  (cd src/AI4NG.MVEP.Core/Legacy && sha256sum -c ../../../docs/legacy-sha256.txt)
+                  dotnet build AI4NG.MVEP.sln -c Release
+                  dotnet run --project src/AI4NG.MVEP.Console -c Release --no-build -- --help
+                  mkdir -p artifacts
+                  dotnet publish src/AI4NG.MVEP.Lambda/AI4NG.MVEP.Lambda.csproj -c Release --framework net10.0 --runtime linux-x64 --self-contained false /p:GenerateRuntimeConfigurationFiles=true --output artifacts/lambda-publish
+                  test -f artifacts/lambda-publish/AI4NG.MVEP.Lambda.dll
+                  test -f artifacts/lambda-publish/AI4NG.MVEP.Lambda.runtimeconfig.json
+                  python3 - artifacts <<'PY'
+                  import hashlib
+                  import json
+                  import os
+                  from pathlib import Path
+                  import re
+                  import subprocess
+                  import sys
+                  import time
+                  import zipfile
+
+                  ACCOUNT = "748752133403"
+                  REGION = "eu-west-2"
+                  STACK = "AI4NG-MVEP-Training-prod"
+                  BUCKET = "ai4ng-prod-sam-artifacts-" + ACCOUNT
+                  def require(ok, message):
+                      if not ok:
+                          raise SystemExit(message)
+
+
+                  def aws(service, operation, *args):
+                      cmd = ["aws", service, operation, *map(str, args), "--region", REGION, "--output", "json", "--no-cli-pager"]
+                      return json.loads(subprocess.check_output(cmd))
+
+
+                  def package(work):
+                      app = work / "lambda-publish"
+                      for ext in ("dll", "deps.json", "runtimeconfig.json"):
+                          require((app / ("AI4NG.MVEP.Lambda." + ext)).is_file(), "Missing Lambda assembly or configuration.")
+                      runtime = json.loads((app / "AI4NG.MVEP.Lambda.runtimeconfig.json").read_text(encoding="utf-8-sig"))
+                      require(runtime["runtimeOptions"]["tfm"] == "net10.0", "Expected .NET 10.")
+                      dest = work / "mvep-lambda.zip"
+                      with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                          for path in sorted(app.rglob("*")):
+                              require(not path.is_symlink(), "Unexpected symlink in published output.")
+                              if path.is_file():
+                                  info = zipfile.ZipInfo(path.relative_to(app).as_posix())
+                                  info.external_attr = (0o100755 if os.access(path, os.X_OK) else 0o100644) << 16
+                                  z.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+                      return dest
+
+
+                  def check_plan(changes):
+                      require(len(changes) == 1, "Unexpected resource changes. Do not execute this preview.")
+                      c = changes[0]["ResourceChange"]
+                      require(c["LogicalResourceId"] == "MvepTrainingFunction" and c["ResourceType"] == "AWS::Lambda::Function"
+                              and c["Action"] == "Modify" and c.get("Replacement") == "False",
+                              "Only an in-place update of AI4NG.MVEP.Lambda is expected.")
+                      targets = [d.get("Target", {}) for d in c.get("Details", [])]
+                      require(targets and all(t.get("Attribute") == "Properties" and t.get("Name") == "Code"
+                                              for t in targets), "Changes beyond Lambda Code detected. Review separately.")
+
+
+                  def main(work):
+                      rev = os.environ["AI4NG_SOURCE_SHA"]
+                      require(re.fullmatch(r"[0-9a-f]{40}", rev) and rev == os.environ["CODEBUILD_RESOLVED_SOURCE_VERSION"],
+                              "Commit mismatch.")
+                      require(os.environ["MVEP_ARTIFACT_BUCKET"] == BUCKET and aws("sts", "get-caller-identity")["Account"] == ACCOUNT,
+                              "Expected the Bath account and SAM bucket.")
+                      stack = aws("cloudformation", "describe-stacks", "--stack-name", STACK)["Stacks"][0]
+                      params = {"FunctionName":"ai4ng-prod-mvep-training",
+                                "TrainingRoleArn":f"arn:aws:iam::{ACCOUNT}:role/UOB_Service_ai4ng-prod-mvep-training-role",
+                                "ClassifierTableName":"ai4ng-prod-mvep-classifier-parameters",
+                                "ResultsBucketName":"ai4ng-prod-eeg-results-"+ACCOUNT}
+                      require(stack["StackStatus"] in ("CREATE_COMPLETE","UPDATE_COMPLETE","UPDATE_ROLLBACK_COMPLETE")
+                              and not stack.get("RoleARN") and
+                              {x["ParameterKey"]:x["ParameterValue"] for x in stack["Parameters"]} == params,
+                              "Check training stack status, service role and production parameters.")
+                      source = Path("infra/mvep-training-template.yaml").read_text(encoding="utf-8-sig")
+                      require(hashlib.sha256(source.encode()).hexdigest() == "3639c3a6d7b58a7bdd991e7d4bde7110b42353d80c387cdf8cb93cd2547a338a", "Training template changed. Review it separately.")
+                      old = "Code: ../artifacts/mvep-lambda.zip"
+                      require(source.count(old)==1, "Unexpected Code path")
+                      archive = package(work)
+                      sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+                      key = f"{STACK}/packages/{rev}/{sha}.zip"
+                      put = aws("s3api", "put-object", "--bucket", BUCKET, "--key", key, "--body", archive,
+                                "--expected-bucket-owner", ACCOUNT, "--content-type", "application/zip")
+                      version = put.get("VersionId")
+                      require(version and version != "null", "Expected versioning in the SAM artifact bucket.")
+                      uri = json.dumps(dict(S3Bucket=BUCKET, S3Key=key, S3ObjectVersion=version))
+                      template = work / "packaged.yaml"
+                      template.write_text(source.replace(old, "Code: " + uri), encoding="utf-8")
+                      name = "bath-mvep-" + rev[:12] + "-" + os.environ["CODEBUILD_BUILD_NUMBER"]
+                      print("Commit", rev, "ZIP SHA256", sha, "S3 version", version, flush=True)
+                      plan = aws("cloudformation", "create-change-set", "--stack-name", STACK, "--change-set-name", name,
+                                 "--change-set-type", "UPDATE", "--template-body", "file://" + str(template),
+                                 "--parameters", *[f"ParameterKey={k},UsePreviousValue=true" for k in params],
+                                 "--description", f"Review mVEP {rev} SHA256 {sha}")["Id"]
+                      print("Unexecuted preview", plan, flush=True)
+                      for _ in range(60):
+                          response = aws("cloudformation", "describe-change-set", "--stack-name", STACK, "--change-set-name", plan)
+                          if response["Status"] == "CREATE_COMPLETE" and response["ExecutionStatus"] == "AVAILABLE":
+                              check_plan(response["Changes"])
+                              (work / "change.txt").write_text(plan, encoding="ascii")
+                              return
+                          if response["Status"] == "FAILED":
+                              raise SystemExit(response.get("StatusReason", "Failed to prepare change set."))
+                          time.sleep(4)
+                      raise SystemExit("Timed out waiting for a change set. No execution requested.")
+
+
+                  if __name__ == "__main__":
+                      main(Path(sys.argv[1]))
+                  PY
+                  export MVEP_CHANGE_SET="$(cat artifacts/change.txt)"
+                  echo "Review only $MVEP_CHANGE_SET"
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/standard:7.0
+        ImagePullCredentialsType: CODEBUILD
+        PrivilegedMode: false
+        EnvironmentVariables:
+          - Name: MVEP_ARTIFACT_BUCKET
+            Value: !Ref ArtifactBucketName
+          - Name: MVEP_PACKAGE_PREFIX
+            Value: !Sub AI4NG-MVEP-Training-${EnvironmentName}/packages
+      TimeoutInMinutes: 15
+      QueuedTimeoutInMinutes: 30
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/BathDelegatedBoundaryPolicy
+      RoleName: !Sub UOB_Service_ai4ng-${EnvironmentName}-mvep-codepipeline-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: RunMvepPipeline
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: UseExistingGitHubConnection
+                Effect: Allow
+                Action:
+                  - codeconnections:UseConnection
+                  - codestar-connections:UseConnection
+                Resource: !Ref ConnectionArn
+              - Sid: ReadArtifactBucketMetadata
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:GetBucketVersioning
+                  - s3:GetBucketAcl
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: AccessOnlyMvepPipelineArtifacts
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                # CodePipeline truncates AI4NG-MVEP-Training-${EnvironmentName} in S3.
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucketName}/AI4NG-MVEP-Training-/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: RunMvepBuild
+                Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource: !GetAtt BuildProject.Arn
+
+  TrainingPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub AI4NG-MVEP-Training-${EnvironmentName}
+      PipelineType: V2
+      ExecutionMode: QUEUED
+      Triggers:
+        - ProviderType: CodeStarSourceConnection
+          GitConfiguration:
+            SourceActionName: GitHub
+            Push:
+              - Branches:
+                  Includes: [!Ref GitHubBranch]
+                FilePaths:
+                  Includes:
+                    - 'src/**'
+                    - 'infra/mvep-training-template.yaml'
+                    - 'buildspec.yml'
+                    - 'AI4NG.MVEP.sln'
+                    - 'docs/legacy-sha256.txt'
+                    - 'Directory.Build.*'
+                    - 'Directory.Packages.props'
+                    - 'global.json'
+      RoleArn: !GetAtt PipelineRole.Arn
+      RestartExecutionOnUpdate: false
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactBucketName
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: GitHub
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: '1'
+              Namespace: SourceVariables
+              Configuration:
+                ConnectionArn: !Ref ConnectionArn
+                FullRepositoryId: !Ref GitHubRepository
+                BranchName: !Ref GitHubBranch
+                DetectChanges: 'false'
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts:
+                - Name: SourceArtifact
+              RunOrder: 1
+        - Name: BuildAndPreview
+          Actions:
+            - Name: BuildAndPackage
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Namespace: PreviewVariables
+              Configuration:
+                ProjectName: !Ref BuildProject
+                EnvironmentVariables: '[{"name":"AI4NG_SOURCE_SHA","value":"#{SourceVariables.CommitId}","type":"PLAINTEXT"}]'
+              InputArtifacts:
+                - Name: SourceArtifact
+              RunOrder: 1
+
+Outputs:
+  PipelineName:
+    Value: !Ref TrainingPipeline
+  BuildProjectName:
+    Value: !Ref BuildProject
+  TrainingStackName:
+    Value: !Sub AI4NG-MVEP-Training-${EnvironmentName}
+  TrainingFunctionName:
+    Value: !Sub ai4ng-${EnvironmentName}-mvep-training
+  TrainingFunctionArn:
+    Value: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:ai4ng-${EnvironmentName}-mvep-training
+
