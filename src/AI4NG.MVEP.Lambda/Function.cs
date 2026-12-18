@@ -105,14 +105,8 @@ public class Function
                     inputPath,
                     csvPath);
 
-                if (request.PersistClassifier &&
-                    !string.Equals(metadata.SessionName, request.SessionName,
-                        StringComparison.Ordinal))
-                {
-                    throw new InvalidDataException(
-                        "Session name does not match recording metadata.");
-                }
-
+                // The upload request supplies the persisted session identity.
+                // The recording metadata describes the EEG acquisition.
                 fs = metadata.Frequency;
 
                 context.Logger.LogLine(
