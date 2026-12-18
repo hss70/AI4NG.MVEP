@@ -74,10 +74,9 @@ public static class SessionFileReader
                 "Expected one trigger channel.");
         }
 
-        if (!string.Equals(
-            metadata.SessionType,
-            "MVEP",
-            StringComparison.OrdinalIgnoreCase))
+        var sessionType = metadata.SessionType?.Trim();
+        if (!string.Equals(sessionType, "MVEP", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(sessionType, "NeuroMVEP", StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidDataException(
                 $"Unexpected session type: {metadata.SessionType}");
