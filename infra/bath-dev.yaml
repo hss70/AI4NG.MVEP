@@ -1,0 +1,39 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Permanent AI4NG mVEP training Lambda. Package with buildspec.yml before deploying.
+
+Parameters:
+  DevBuild:
+    Type: String
+    AllowedPattern: '[0-9a-f]{40}-[0-9]+'
+  Environment:
+    Type: String
+    AllowedValues: [dev]
+    Default: dev
+Resources:
+  MvepTrainingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ai4ng-${Environment}-mvep-training
+      Description: Train mVEP classifiers from session ZIPs and optionally persist parameters and artifacts.
+      PackageType: Zip
+      Runtime: dotnet10
+      Architectures:
+        - x86_64
+      Handler: AI4NG.MVEP.Lambda::AI4NG.MVEP.Lambda.Function::FunctionHandler
+      Role: !Sub arn:aws:iam::${AWS::AccountId}:role/UOB_Service_ai4ng-${Environment}-mvep-training-role
+      MemorySize: 1024
+      Timeout: 60
+      # aws cloudformation package converts this relative ZIP path into S3Bucket/S3Key.
+      Code:
+        S3Bucket: !ImportValue AI4NG-dev-SamArtifactBucketName
+        S3Key: !Sub "bath-dev/MVEP/${DevBuild}/AI4NG.MVEP.Lambda.zip"
+      Environment:
+        Variables:
+          MVEP_CLASSIFIER_TABLE: !Sub ai4ng-${Environment}-mvep-classifier-parameters
+          MVEP_RESULTS_BUCKET: !Sub ai4ng-${Environment}-eeg-results-${AWS::AccountId}
+
+Outputs:
+  TrainingFunctionName:
+    Value: !Ref MvepTrainingFunction
+  TrainingFunctionArn:
+    Value: !GetAtt MvepTrainingFunction.Arn
